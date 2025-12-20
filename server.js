@@ -1,6 +1,7 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const Database = require('better-sqlite3');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -9,8 +10,23 @@ const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-producti
 // Middleware
 app.use(express.json());
 
-// In-memory user storage (use a database in production)
-const users = [];
+// Initialize SQLite database
+const db = new Database('auth.db');
+
+// Create users table if it doesn't exist
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    password TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )
+`);
+
+// Prepared statements for better performance
+const findUserByUsername = db.prepare('SELECT * FROM users WHERE username = ?');
+const insertUser = db.prepare('INSERT INTO users (username, password) VALUES (?, ?)');
+const getAllUsers = db.prepare('SELECT id, username, created_at FROM users');
 
 // Authentication middleware
 const authenticateToken = (req, res, next) => {
@@ -47,7 +63,7 @@ app.post('/register', async (req, res) => {
     }
 
     // Check if user already exists
-    const existingUser = users.find(u => u.username === username);
+    const existingUser = findUserByUsername.get(username);
     if (existingUser) {
       return res.status(409).json({ error: 'Username already exists' });
     }
@@ -55,17 +71,12 @@ app.post('/register', async (req, res) => {
     // Hash password
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Create user
-    const user = {
-      id: users.length + 1,
-      username,
-      password: hashedPassword
-    };
-    users.push(user);
+    // Create user in database
+    const result = insertUser.run(username, hashedPassword);
 
     res.status(201).json({
       message: 'User registered successfully',
-      user: { id: user.id, username: user.username }
+      user: { id: result.lastInsertRowid, username }
     });
   } catch (error) {
     res.status(500).json({ error: 'Registration failed' });
@@ -81,8 +92,8 @@ app.post('/login', async (req, res) => {
       return res.status(400).json({ error: 'Username and password are required' });
     }
 
-    // Find user
-    const user = users.find(u => u.username === username);
+    // Find user in database
+    const user = findUserByUsername.get(username);
     if (!user) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -119,8 +130,8 @@ app.get('/profile', authenticateToken, (req, res) => {
 
 // Protected route - Get all users (admin example)
 app.get('/users', authenticateToken, (req, res) => {
-  const safeUsers = users.map(u => ({ id: u.id, username: u.username }));
-  res.json({ users: safeUsers });
+  const users = getAllUsers.all();
+  res.json({ users });
 });
 
 // Start server
