@@ -3,6 +3,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const Database = require('better-sqlite3');
+const rateLimit = require('express-rate-limit');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -10,6 +11,27 @@ const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-producti
 
 // Middleware
 app.use(express.json());
+
+// General rate limiter - 100 requests per 15 minutes
+const generalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  message: { error: 'Too many requests, please try again later' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// Strict rate limiter for auth endpoints - 5 requests per 15 minutes
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: { error: 'Too many authentication attempts, please try again later' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// Apply general rate limiter to all routes
+app.use(generalLimiter);
 
 // Initialize SQLite database
 const db = new Database('auth.db');
@@ -78,7 +100,7 @@ app.get('/', (req, res) => {
 });
 
 // Register a new user
-app.post('/register', async (req, res) => {
+app.post('/register', authLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
 
@@ -108,7 +130,7 @@ app.post('/register', async (req, res) => {
 });
 
 // Login
-app.post('/login', async (req, res) => {
+app.post('/login', authLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
 
@@ -145,7 +167,7 @@ app.post('/login', async (req, res) => {
 });
 
 // Request password reset
-app.post('/forgot-password', (req, res) => {
+app.post('/forgot-password', authLimiter, (req, res) => {
   try {
     const { username } = req.body;
 
@@ -182,7 +204,7 @@ app.post('/forgot-password', (req, res) => {
 });
 
 // Reset password with token
-app.post('/reset-password', async (req, res) => {
+app.post('/reset-password', authLimiter, async (req, res) => {
   try {
     const { token, newPassword } = req.body;
 
