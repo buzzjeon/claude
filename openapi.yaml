@@ -433,7 +433,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: JWT 토큰을 `Authorization: Bearer <token>` 형식으로 전달
+      description: "JWT 토큰을 Authorization: Bearer {token} 형식으로 전달"
 
   schemas:
     Error:
