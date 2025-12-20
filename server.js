@@ -237,6 +237,41 @@ app.post('/reset-password', authLimiter, async (req, res) => {
   }
 });
 
+// Change password (authenticated users)
+app.post('/change-password', authenticateToken, async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body;
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required' });
+    }
+
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters' });
+    }
+
+    // Get user from database
+    const user = findUserById.get(req.user.id);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Verify current password
+    const validPassword = await bcrypt.compare(currentPassword, user.password);
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+
+    // Hash and update new password
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    updateUserPassword.run(hashedPassword, user.id);
+
+    res.json({ message: 'Password changed successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to change password' });
+  }
+});
+
 // Protected route - Get current user profile
 app.get('/profile', authenticateToken, (req, res) => {
   res.json({
@@ -260,6 +295,7 @@ app.listen(PORT, () => {
   console.log('  POST /login           - Login and get JWT token');
   console.log('  POST /forgot-password - Request password reset token');
   console.log('  POST /reset-password  - Reset password with token');
+  console.log('  POST /change-password - Change password (protected)');
   console.log('  GET  /profile         - Get user profile (protected)');
   console.log('  GET  /users           - List all users (protected)');
 });
