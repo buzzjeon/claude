@@ -1,6 +1,7 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const Database = require('better-sqlite3');
 
 const app = express();
@@ -23,10 +24,33 @@ db.exec(`
   )
 `);
 
+// Create password reset tokens table
+db.exec(`
+  CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    token TEXT UNIQUE NOT NULL,
+    expires_at DATETIME NOT NULL,
+    used INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+  )
+`);
+
 // Prepared statements for better performance
 const findUserByUsername = db.prepare('SELECT * FROM users WHERE username = ?');
+const findUserById = db.prepare('SELECT * FROM users WHERE id = ?');
 const insertUser = db.prepare('INSERT INTO users (username, password) VALUES (?, ?)');
+const updateUserPassword = db.prepare('UPDATE users SET password = ? WHERE id = ?');
 const getAllUsers = db.prepare('SELECT id, username, created_at FROM users');
+
+// Password reset token statements
+const insertResetToken = db.prepare('INSERT INTO password_reset_tokens (user_id, token, expires_at) VALUES (?, ?, ?)');
+const findValidResetToken = db.prepare(`
+  SELECT * FROM password_reset_tokens
+  WHERE token = ? AND used = 0 AND expires_at > datetime('now')
+`);
+const markTokenUsed = db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE id = ?');
 
 // Authentication middleware
 const authenticateToken = (req, res, next) => {
@@ -120,6 +144,77 @@ app.post('/login', async (req, res) => {
   }
 });
 
+// Request password reset
+app.post('/forgot-password', (req, res) => {
+  try {
+    const { username } = req.body;
+
+    if (!username) {
+      return res.status(400).json({ error: 'Username is required' });
+    }
+
+    // Find user
+    const user = findUserByUsername.get(username);
+    if (!user) {
+      // Return success even if user doesn't exist (security best practice)
+      return res.json({ message: 'If the username exists, a reset token has been generated' });
+    }
+
+    // Generate secure reset token
+    const resetToken = crypto.randomBytes(32).toString('hex');
+
+    // Token expires in 1 hour
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+
+    // Store token in database
+    insertResetToken.run(user.id, resetToken, expiresAt);
+
+    // In production, send this token via email instead of returning it
+    res.json({
+      message: 'Password reset token generated',
+      resetToken,
+      expiresIn: '1 hour',
+      note: 'In production, this token would be sent via email'
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to generate reset token' });
+  }
+});
+
+// Reset password with token
+app.post('/reset-password', async (req, res) => {
+  try {
+    const { token, newPassword } = req.body;
+
+    if (!token || !newPassword) {
+      return res.status(400).json({ error: 'Token and new password are required' });
+    }
+
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    }
+
+    // Find valid token
+    const resetToken = findValidResetToken.get(token);
+    if (!resetToken) {
+      return res.status(400).json({ error: 'Invalid or expired reset token' });
+    }
+
+    // Hash new password
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+
+    // Update user password
+    updateUserPassword.run(hashedPassword, resetToken.user_id);
+
+    // Mark token as used
+    markTokenUsed.run(resetToken.id);
+
+    res.json({ message: 'Password reset successful' });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to reset password' });
+  }
+});
+
 // Protected route - Get current user profile
 app.get('/profile', authenticateToken, (req, res) => {
   res.json({
@@ -138,11 +233,13 @@ app.get('/users', authenticateToken, (req, res) => {
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
   console.log('\nAvailable endpoints:');
-  console.log('  GET  /          - Health check');
-  console.log('  POST /register  - Register new user');
-  console.log('  POST /login     - Login and get JWT token');
-  console.log('  GET  /profile   - Get user profile (protected)');
-  console.log('  GET  /users     - List all users (protected)');
+  console.log('  GET  /                - Health check');
+  console.log('  POST /register        - Register new user');
+  console.log('  POST /login           - Login and get JWT token');
+  console.log('  POST /forgot-password - Request password reset token');
+  console.log('  POST /reset-password  - Reset password with token');
+  console.log('  GET  /profile         - Get user profile (protected)');
+  console.log('  GET  /users           - List all users (protected)');
 });
 
 module.exports = app;
