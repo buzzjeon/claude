@@ -73,6 +73,23 @@ db.exec(`
   )
 `);
 
+// Create OAuth clients table
+db.exec(`
+  CREATE TABLE IF NOT EXISTS oauth_clients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT UNIQUE NOT NULL,
+    client_secret TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    redirect_uris TEXT NOT NULL,
+    allowed_scopes TEXT DEFAULT '["read"]',
+    owner_id INTEGER NOT NULL,
+    is_confidential INTEGER DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (owner_id) REFERENCES users(id)
+  )
+`);
+
 // Prepared statements for better performance
 const findUserByUsername = db.prepare('SELECT * FROM users WHERE username = ?');
 const findUserById = db.prepare('SELECT * FROM users WHERE id = ?');
@@ -96,6 +113,22 @@ const findValidRefreshToken = db.prepare(`
 `);
 const revokeRefreshToken = db.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE token = ?');
 const revokeAllUserRefreshTokens = db.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?');
+
+// OAuth client statements
+const insertClient = db.prepare(`
+  INSERT INTO oauth_clients (client_id, client_secret, name, description, redirect_uris, allowed_scopes, owner_id, is_confidential)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const findClientById = db.prepare('SELECT * FROM oauth_clients WHERE client_id = ?');
+const findClientsByOwner = db.prepare('SELECT client_id, name, description, redirect_uris, allowed_scopes, is_confidential, created_at FROM oauth_clients WHERE owner_id = ?');
+const deleteClient = db.prepare('DELETE FROM oauth_clients WHERE client_id = ? AND owner_id = ?');
+const updateClient = db.prepare(`
+  UPDATE oauth_clients SET name = ?, description = ?, redirect_uris = ?, allowed_scopes = ?
+  WHERE client_id = ? AND owner_id = ?
+`);
+
+// Available scopes
+const AVAILABLE_SCOPES = ['read', 'write', 'profile', 'email', 'admin'];
 
 // Helper function to generate tokens
 function generateTokens(user) {
@@ -283,6 +316,257 @@ app.post('/logout-all', authenticateToken, (req, res) => {
   }
 });
 
+// ==================== OAuth Client Management ====================
+
+// Register a new OAuth client
+app.post('/clients', authenticateToken, (req, res) => {
+  try {
+    const { name, description, redirectUris, scopes, isConfidential } = req.body;
+
+    // Validate required fields
+    if (!name || !redirectUris) {
+      return res.status(400).json({ error: 'Name and redirectUris are required' });
+    }
+
+    // Validate redirectUris is an array
+    if (!Array.isArray(redirectUris) || redirectUris.length === 0) {
+      return res.status(400).json({ error: 'redirectUris must be a non-empty array' });
+    }
+
+    // Validate redirect URIs format
+    for (const uri of redirectUris) {
+      try {
+        new URL(uri);
+      } catch {
+        return res.status(400).json({ error: `Invalid redirect URI: ${uri}` });
+      }
+    }
+
+    // Validate scopes
+    const requestedScopes = scopes || ['read'];
+    if (!Array.isArray(requestedScopes)) {
+      return res.status(400).json({ error: 'scopes must be an array' });
+    }
+    for (const scope of requestedScopes) {
+      if (!AVAILABLE_SCOPES.includes(scope)) {
+        return res.status(400).json({ error: `Invalid scope: ${scope}. Available: ${AVAILABLE_SCOPES.join(', ')}` });
+      }
+    }
+
+    // Generate client credentials
+    const clientId = crypto.randomBytes(16).toString('hex');
+    const clientSecret = crypto.randomBytes(32).toString('hex');
+
+    // Store client
+    insertClient.run(
+      clientId,
+      clientSecret,
+      name,
+      description || null,
+      JSON.stringify(redirectUris),
+      JSON.stringify(requestedScopes),
+      req.user.id,
+      isConfidential !== false ? 1 : 0
+    );
+
+    res.status(201).json({
+      message: 'Client registered successfully',
+      client: {
+        clientId,
+        clientSecret,
+        name,
+        description: description || null,
+        redirectUris,
+        scopes: requestedScopes,
+        isConfidential: isConfidential !== false
+      },
+      warning: 'Store the client_secret securely. It cannot be retrieved again.'
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to register client' });
+  }
+});
+
+// List user's OAuth clients
+app.get('/clients', authenticateToken, (req, res) => {
+  try {
+    const clients = findClientsByOwner.all(req.user.id);
+
+    // Parse JSON fields
+    const parsedClients = clients.map(client => ({
+      clientId: client.client_id,
+      name: client.name,
+      description: client.description,
+      redirectUris: JSON.parse(client.redirect_uris),
+      scopes: JSON.parse(client.allowed_scopes),
+      isConfidential: client.is_confidential === 1,
+      createdAt: client.created_at
+    }));
+
+    res.json({ clients: parsedClients });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to retrieve clients' });
+  }
+});
+
+// Get a specific client
+app.get('/clients/:clientId', authenticateToken, (req, res) => {
+  try {
+    const client = findClientById.get(req.params.clientId);
+
+    if (!client) {
+      return res.status(404).json({ error: 'Client not found' });
+    }
+
+    // Check ownership
+    if (client.owner_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    res.json({
+      client: {
+        clientId: client.client_id,
+        name: client.name,
+        description: client.description,
+        redirectUris: JSON.parse(client.redirect_uris),
+        scopes: JSON.parse(client.allowed_scopes),
+        isConfidential: client.is_confidential === 1,
+        createdAt: client.created_at
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to retrieve client' });
+  }
+});
+
+// Update a client
+app.put('/clients/:clientId', authenticateToken, (req, res) => {
+  try {
+    const { name, description, redirectUris, scopes } = req.body;
+
+    // Check client exists
+    const client = findClientById.get(req.params.clientId);
+    if (!client) {
+      return res.status(404).json({ error: 'Client not found' });
+    }
+
+    // Check ownership
+    if (client.owner_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    // Validate redirectUris if provided
+    if (redirectUris) {
+      if (!Array.isArray(redirectUris) || redirectUris.length === 0) {
+        return res.status(400).json({ error: 'redirectUris must be a non-empty array' });
+      }
+      for (const uri of redirectUris) {
+        try {
+          new URL(uri);
+        } catch {
+          return res.status(400).json({ error: `Invalid redirect URI: ${uri}` });
+        }
+      }
+    }
+
+    // Validate scopes if provided
+    if (scopes) {
+      if (!Array.isArray(scopes)) {
+        return res.status(400).json({ error: 'scopes must be an array' });
+      }
+      for (const scope of scopes) {
+        if (!AVAILABLE_SCOPES.includes(scope)) {
+          return res.status(400).json({ error: `Invalid scope: ${scope}` });
+        }
+      }
+    }
+
+    // Update client
+    const result = updateClient.run(
+      name || client.name,
+      description !== undefined ? description : client.description,
+      redirectUris ? JSON.stringify(redirectUris) : client.redirect_uris,
+      scopes ? JSON.stringify(scopes) : client.allowed_scopes,
+      req.params.clientId,
+      req.user.id
+    );
+
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Client not found or access denied' });
+    }
+
+    res.json({ message: 'Client updated successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to update client' });
+  }
+});
+
+// Delete a client
+app.delete('/clients/:clientId', authenticateToken, (req, res) => {
+  try {
+    const result = deleteClient.run(req.params.clientId, req.user.id);
+
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Client not found or access denied' });
+    }
+
+    res.json({ message: 'Client deleted successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to delete client' });
+  }
+});
+
+// Regenerate client secret
+app.post('/clients/:clientId/secret', authenticateToken, (req, res) => {
+  try {
+    const client = findClientById.get(req.params.clientId);
+
+    if (!client) {
+      return res.status(404).json({ error: 'Client not found' });
+    }
+
+    if (client.owner_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    // Generate new secret
+    const newSecret = crypto.randomBytes(32).toString('hex');
+
+    // Update in database
+    db.prepare('UPDATE oauth_clients SET client_secret = ? WHERE client_id = ?').run(newSecret, req.params.clientId);
+
+    res.json({
+      message: 'Client secret regenerated successfully',
+      clientSecret: newSecret,
+      warning: 'Store the new client_secret securely. It cannot be retrieved again.'
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to regenerate client secret' });
+  }
+});
+
+// Get available scopes
+app.get('/scopes', (req, res) => {
+  res.json({
+    scopes: AVAILABLE_SCOPES.map(scope => ({
+      name: scope,
+      description: getScopeDescription(scope)
+    }))
+  });
+});
+
+// Helper function for scope descriptions
+function getScopeDescription(scope) {
+  const descriptions = {
+    read: 'Read access to user resources',
+    write: 'Write access to user resources',
+    profile: 'Access to user profile information',
+    email: 'Access to user email address',
+    admin: 'Administrative access'
+  };
+  return descriptions[scope] || scope;
+}
+
 // Request password reset
 app.post('/forgot-password', authLimiter, (req, res) => {
   try {
@@ -407,17 +691,25 @@ app.get('/users', authenticateToken, (req, res) => {
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
   console.log('\nAvailable endpoints:');
-  console.log('  GET  /                - Health check');
-  console.log('  POST /register        - Register new user');
-  console.log('  POST /login           - Login and get tokens');
-  console.log('  POST /refresh-token   - Refresh access token');
-  console.log('  POST /logout          - Logout (revoke refresh token)');
-  console.log('  POST /logout-all      - Logout from all devices (protected)');
-  console.log('  POST /forgot-password - Request password reset token');
-  console.log('  POST /reset-password  - Reset password with token');
-  console.log('  POST /change-password - Change password (protected)');
-  console.log('  GET  /profile         - Get user profile (protected)');
-  console.log('  GET  /users           - List all users (protected)');
+  console.log('  GET  /                      - Health check');
+  console.log('  POST /register              - Register new user');
+  console.log('  POST /login                 - Login and get tokens');
+  console.log('  POST /refresh-token         - Refresh access token');
+  console.log('  POST /logout                - Logout (revoke refresh token)');
+  console.log('  POST /logout-all            - Logout from all devices (protected)');
+  console.log('  POST /forgot-password       - Request password reset token');
+  console.log('  POST /reset-password        - Reset password with token');
+  console.log('  POST /change-password       - Change password (protected)');
+  console.log('  GET  /profile               - Get user profile (protected)');
+  console.log('  GET  /users                 - List all users (protected)');
+  console.log('\n  OAuth Client Management (protected):');
+  console.log('  POST   /clients             - Register new client');
+  console.log('  GET    /clients             - List your clients');
+  console.log('  GET    /clients/:id         - Get client details');
+  console.log('  PUT    /clients/:id         - Update client');
+  console.log('  DELETE /clients/:id         - Delete client');
+  console.log('  POST   /clients/:id/secret  - Regenerate client secret');
+  console.log('  GET    /scopes              - List available scopes');
 });
 
 module.exports = app;
