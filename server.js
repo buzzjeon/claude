@@ -8,6 +8,7 @@ const rateLimit = require('express-rate-limit');
 const app = express();
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
+const REFRESH_TOKEN_EXPIRY_DAYS = 7;
 
 // Middleware
 app.use(express.json());
@@ -59,6 +60,19 @@ db.exec(`
   )
 `);
 
+// Create refresh tokens table
+db.exec(`
+  CREATE TABLE IF NOT EXISTS refresh_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    token TEXT UNIQUE NOT NULL,
+    expires_at DATETIME NOT NULL,
+    revoked INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+  )
+`);
+
 // Prepared statements for better performance
 const findUserByUsername = db.prepare('SELECT * FROM users WHERE username = ?');
 const findUserById = db.prepare('SELECT * FROM users WHERE id = ?');
@@ -73,6 +87,39 @@ const findValidResetToken = db.prepare(`
   WHERE token = ? AND used = 0 AND expires_at > datetime('now')
 `);
 const markTokenUsed = db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE id = ?');
+
+// Refresh token statements
+const insertRefreshToken = db.prepare('INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (?, ?, ?)');
+const findValidRefreshToken = db.prepare(`
+  SELECT * FROM refresh_tokens
+  WHERE token = ? AND revoked = 0 AND expires_at > datetime('now')
+`);
+const revokeRefreshToken = db.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE token = ?');
+const revokeAllUserRefreshTokens = db.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?');
+
+// Helper function to generate tokens
+function generateTokens(user) {
+  // Access token (short-lived: 15 minutes)
+  const accessToken = jwt.sign(
+    { id: user.id, username: user.username, type: 'access' },
+    JWT_SECRET,
+    { expiresIn: '15m' }
+  );
+
+  // Refresh token (long-lived: 7 days)
+  const refreshToken = crypto.randomBytes(64).toString('hex');
+  const expiresAt = new Date(Date.now() + REFRESH_TOKEN_EXPIRY_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+  // Store refresh token in database
+  insertRefreshToken.run(user.id, refreshToken, expiresAt);
+
+  return {
+    accessToken,
+    refreshToken,
+    expiresIn: 900, // 15 minutes in seconds
+    refreshExpiresIn: REFRESH_TOKEN_EXPIRY_DAYS * 24 * 60 * 60 // 7 days in seconds
+  };
+}
 
 // Authentication middleware
 const authenticateToken = (req, res, next) => {
@@ -150,19 +197,89 @@ app.post('/login', authLimiter, async (req, res) => {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    // Generate JWT token
-    const token = jwt.sign(
-      { id: user.id, username: user.username },
-      JWT_SECRET,
-      { expiresIn: '1h' }
-    );
+    // Generate access and refresh tokens
+    const tokens = generateTokens(user);
 
     res.json({
       message: 'Login successful',
-      token
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      tokenType: 'Bearer'
     });
   } catch (error) {
     res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+// Refresh access token
+app.post('/refresh-token', (req, res) => {
+  try {
+    const { refreshToken } = req.body;
+
+    if (!refreshToken) {
+      return res.status(400).json({ error: 'Refresh token is required' });
+    }
+
+    // Find valid refresh token
+    const tokenRecord = findValidRefreshToken.get(refreshToken);
+    if (!tokenRecord) {
+      return res.status(401).json({ error: 'Invalid or expired refresh token' });
+    }
+
+    // Get user
+    const user = findUserById.get(tokenRecord.user_id);
+    if (!user) {
+      return res.status(401).json({ error: 'User not found' });
+    }
+
+    // Revoke old refresh token (rotation)
+    revokeRefreshToken.run(refreshToken);
+
+    // Generate new tokens
+    const tokens = generateTokens(user);
+
+    res.json({
+      message: 'Token refreshed successfully',
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      tokenType: 'Bearer'
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to refresh token' });
+  }
+});
+
+// Logout (revoke refresh token)
+app.post('/logout', (req, res) => {
+  try {
+    const { refreshToken } = req.body;
+
+    if (!refreshToken) {
+      return res.status(400).json({ error: 'Refresh token is required' });
+    }
+
+    // Revoke the refresh token
+    const result = revokeRefreshToken.run(refreshToken);
+
+    if (result.changes === 0) {
+      return res.status(400).json({ error: 'Invalid refresh token' });
+    }
+
+    res.json({ message: 'Logged out successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Logout failed' });
+  }
+});
+
+// Logout from all devices (revoke all refresh tokens)
+app.post('/logout-all', authenticateToken, (req, res) => {
+  try {
+    revokeAllUserRefreshTokens.run(req.user.id);
+    res.json({ message: 'Logged out from all devices successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Logout failed' });
   }
 });
 
@@ -292,7 +409,10 @@ app.listen(PORT, () => {
   console.log('\nAvailable endpoints:');
   console.log('  GET  /                - Health check');
   console.log('  POST /register        - Register new user');
-  console.log('  POST /login           - Login and get JWT token');
+  console.log('  POST /login           - Login and get tokens');
+  console.log('  POST /refresh-token   - Refresh access token');
+  console.log('  POST /logout          - Logout (revoke refresh token)');
+  console.log('  POST /logout-all      - Logout from all devices (protected)');
   console.log('  POST /forgot-password - Request password reset token');
   console.log('  POST /reset-password  - Reset password with token');
   console.log('  POST /change-password - Change password (protected)');

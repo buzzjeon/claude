@@ -116,10 +116,11 @@ paths:
         - Authentication
       summary: 로그인
       description: |
-        사용자 인증 후 JWT 토큰을 발급합니다.
+        사용자 인증 후 Access Token과 Refresh Token을 발급합니다.
 
         **Rate Limit:** 15분당 5회
-        **Token 유효기간:** 1시간
+        **Access Token 유효기간:** 15분
+        **Refresh Token 유효기간:** 7일
       requestBody:
         required: true
         content:
@@ -165,6 +166,144 @@ paths:
                 $ref: '#/components/schemas/Error'
               example:
                 error: Login failed
+
+  /refresh-token:
+    post:
+      tags:
+        - Authentication
+      summary: 토큰 갱신
+      description: |
+        Refresh Token을 사용하여 새로운 Access Token을 발급받습니다.
+
+        **Token Rotation:** 사용된 Refresh Token은 폐기되고 새로운 Refresh Token이 발급됩니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '200':
+          description: 토큰 갱신 성공
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          description: 필수 필드 누락
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Refresh token is required
+        '401':
+          description: 유효하지 않은 토큰
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Invalid or expired refresh token
+        '500':
+          description: 서버 오류
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Failed to refresh token
+
+  /logout:
+    post:
+      tags:
+        - Authentication
+      summary: 로그아웃
+      description: |
+        현재 세션의 Refresh Token을 폐기합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '200':
+          description: 로그아웃 성공
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+              example:
+                message: Logged out successfully
+        '400':
+          description: 유효하지 않은 요청
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                missing_token:
+                  summary: 토큰 누락
+                  value:
+                    error: Refresh token is required
+                invalid_token:
+                  summary: 유효하지 않은 토큰
+                  value:
+                    error: Invalid refresh token
+        '500':
+          description: 서버 오류
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Logout failed
+
+  /logout-all:
+    post:
+      tags:
+        - Authentication
+      summary: 모든 기기에서 로그아웃
+      description: |
+        사용자의 모든 Refresh Token을 폐기합니다.
+
+        **인증 필요:** Bearer Token
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: 로그아웃 성공
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+              example:
+                message: Logged out from all devices successfully
+        '401':
+          description: 인증 필요
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Access token required
+        '403':
+          description: 토큰 유효하지 않음
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Invalid or expired token
+        '500':
+          description: 서버 오류
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Logout failed
 
   /forgot-password:
     post:
@@ -506,10 +645,53 @@ components:
         message:
           type: string
           example: Login successful
-        token:
+        accessToken:
           type: string
-          description: JWT 토큰 (1시간 유효)
+          description: Access Token (15분 유효)
           example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        refreshToken:
+          type: string
+          description: Refresh Token (7일 유효)
+          example: ac99b27816f2dfb4a452326fa46ae2c7483816c94ced9396...
+        expiresIn:
+          type: integer
+          description: Access Token 만료 시간 (초)
+          example: 900
+        tokenType:
+          type: string
+          example: Bearer
+
+    RefreshTokenRequest:
+      type: object
+      required:
+        - refreshToken
+      properties:
+        refreshToken:
+          type: string
+          description: Refresh Token
+          example: ac99b27816f2dfb4a452326fa46ae2c7483816c94ced9396...
+
+    TokenResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: Token refreshed successfully
+        accessToken:
+          type: string
+          description: 새로운 Access Token
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        refreshToken:
+          type: string
+          description: 새로운 Refresh Token (Rotation)
+          example: d5f51bd5a7f316de263c620c2a7825430c94e8d92d60c81c...
+        expiresIn:
+          type: integer
+          description: Access Token 만료 시간 (초)
+          example: 900
+        tokenType:
+          type: string
+          example: Bearer
 
     ForgotPasswordRequest:
       type: object
