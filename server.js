@@ -90,6 +90,24 @@ db.exec(`
   )
 `);
 
+// Create authorization codes table
+db.exec(`
+  CREATE TABLE IF NOT EXISTS authorization_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT UNIQUE NOT NULL,
+    client_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    code_challenge TEXT,
+    code_challenge_method TEXT,
+    expires_at DATETIME NOT NULL,
+    used INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+  )
+`);
+
 // Prepared statements for better performance
 const findUserByUsername = db.prepare('SELECT * FROM users WHERE username = ?');
 const findUserById = db.prepare('SELECT * FROM users WHERE id = ?');
@@ -126,6 +144,17 @@ const updateClient = db.prepare(`
   UPDATE oauth_clients SET name = ?, description = ?, redirect_uris = ?, allowed_scopes = ?
   WHERE client_id = ? AND owner_id = ?
 `);
+
+// Authorization code statements
+const insertAuthCode = db.prepare(`
+  INSERT INTO authorization_codes (code, client_id, user_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const findValidAuthCode = db.prepare(`
+  SELECT * FROM authorization_codes
+  WHERE code = ? AND used = 0 AND expires_at > datetime('now')
+`);
+const markAuthCodeUsed = db.prepare('UPDATE authorization_codes SET used = 1 WHERE id = ?');
 
 // Available scopes
 const AVAILABLE_SCOPES = ['read', 'write', 'profile', 'email', 'admin'];
@@ -567,6 +596,206 @@ function getScopeDescription(scope) {
   return descriptions[scope] || scope;
 }
 
+// ==================== OAuth 2.0 Authorization Code Flow ====================
+
+// Authorization endpoint - GET /oauth/authorize
+// User must be authenticated to authorize a client
+app.get('/oauth/authorize', authenticateToken, (req, res) => {
+  try {
+    const { response_type, client_id, redirect_uri, scope, state, code_challenge, code_challenge_method } = req.query;
+
+    // Validate response_type
+    if (response_type !== 'code') {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'response_type must be "code"' });
+    }
+
+    // Validate client_id
+    if (!client_id) {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'client_id is required' });
+    }
+
+    // Find client
+    const client = findClientById.get(client_id);
+    if (!client) {
+      return res.status(400).json({ error: 'invalid_client', error_description: 'Client not found' });
+    }
+
+    // Validate redirect_uri
+    if (!redirect_uri) {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'redirect_uri is required' });
+    }
+
+    const allowedUris = JSON.parse(client.redirect_uris);
+    if (!allowedUris.includes(redirect_uri)) {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'redirect_uri not registered for this client' });
+    }
+
+    // Validate and parse scope
+    const requestedScopes = scope ? scope.split(' ') : ['read'];
+    const clientScopes = JSON.parse(client.allowed_scopes);
+    for (const s of requestedScopes) {
+      if (!clientScopes.includes(s)) {
+        const redirectUrl = new URL(redirect_uri);
+        redirectUrl.searchParams.set('error', 'invalid_scope');
+        redirectUrl.searchParams.set('error_description', `Scope "${s}" not allowed for this client`);
+        if (state) redirectUrl.searchParams.set('state', state);
+        return res.redirect(redirectUrl.toString());
+      }
+    }
+
+    // Validate PKCE if provided (required for public clients)
+    if (client.is_confidential === 0 && !code_challenge) {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'code_challenge is required for public clients' });
+    }
+
+    if (code_challenge && code_challenge_method && code_challenge_method !== 'S256' && code_challenge_method !== 'plain') {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'code_challenge_method must be "S256" or "plain"' });
+    }
+
+    // Generate authorization code
+    const code = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString(); // 10 minutes
+
+    // Store authorization code
+    insertAuthCode.run(
+      code,
+      client_id,
+      req.user.id,
+      redirect_uri,
+      requestedScopes.join(' '),
+      code_challenge || null,
+      code_challenge_method || null,
+      expiresAt
+    );
+
+    // Redirect back to client with authorization code
+    const redirectUrl = new URL(redirect_uri);
+    redirectUrl.searchParams.set('code', code);
+    if (state) redirectUrl.searchParams.set('state', state);
+
+    res.redirect(redirectUrl.toString());
+  } catch (error) {
+    res.status(500).json({ error: 'server_error', error_description: 'Authorization failed' });
+  }
+});
+
+// Token endpoint - POST /oauth/token
+// Exchange authorization code for tokens
+app.post('/oauth/token', (req, res) => {
+  try {
+    const { grant_type, code, redirect_uri, client_id, client_secret, code_verifier } = req.body;
+
+    // Validate grant_type
+    if (grant_type !== 'authorization_code') {
+      return res.status(400).json({ error: 'unsupported_grant_type', error_description: 'Only authorization_code grant type is supported' });
+    }
+
+    // Validate required parameters
+    if (!code) {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'code is required' });
+    }
+
+    if (!redirect_uri) {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'redirect_uri is required' });
+    }
+
+    if (!client_id) {
+      return res.status(400).json({ error: 'invalid_request', error_description: 'client_id is required' });
+    }
+
+    // Find the authorization code
+    const authCode = findValidAuthCode.get(code);
+    if (!authCode) {
+      return res.status(400).json({ error: 'invalid_grant', error_description: 'Invalid or expired authorization code' });
+    }
+
+    // Verify client_id matches
+    if (authCode.client_id !== client_id) {
+      return res.status(400).json({ error: 'invalid_grant', error_description: 'client_id mismatch' });
+    }
+
+    // Verify redirect_uri matches
+    if (authCode.redirect_uri !== redirect_uri) {
+      return res.status(400).json({ error: 'invalid_grant', error_description: 'redirect_uri mismatch' });
+    }
+
+    // Find and validate client
+    const client = findClientById.get(client_id);
+    if (!client) {
+      return res.status(400).json({ error: 'invalid_client', error_description: 'Client not found' });
+    }
+
+    // Verify client credentials for confidential clients
+    if (client.is_confidential === 1) {
+      if (!client_secret) {
+        return res.status(401).json({ error: 'invalid_client', error_description: 'client_secret is required for confidential clients' });
+      }
+      if (client.client_secret !== client_secret) {
+        return res.status(401).json({ error: 'invalid_client', error_description: 'Invalid client credentials' });
+      }
+    }
+
+    // Verify PKCE code_verifier if code_challenge was provided
+    if (authCode.code_challenge) {
+      if (!code_verifier) {
+        return res.status(400).json({ error: 'invalid_request', error_description: 'code_verifier is required' });
+      }
+
+      let expectedChallenge;
+      if (authCode.code_challenge_method === 'S256') {
+        expectedChallenge = crypto
+          .createHash('sha256')
+          .update(code_verifier)
+          .digest('base64url');
+      } else {
+        // plain method
+        expectedChallenge = code_verifier;
+      }
+
+      if (expectedChallenge !== authCode.code_challenge) {
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'code_verifier validation failed' });
+      }
+    }
+
+    // Mark authorization code as used
+    markAuthCodeUsed.run(authCode.id);
+
+    // Get user
+    const user = findUserById.get(authCode.user_id);
+    if (!user) {
+      return res.status(400).json({ error: 'invalid_grant', error_description: 'User not found' });
+    }
+
+    // Generate tokens with scope information
+    const accessToken = jwt.sign(
+      {
+        id: user.id,
+        username: user.username,
+        type: 'access',
+        client_id: client_id,
+        scope: authCode.scope
+      },
+      JWT_SECRET,
+      { expiresIn: '15m' }
+    );
+
+    // Generate refresh token
+    const refreshToken = crypto.randomBytes(64).toString('hex');
+    const refreshExpiresAt = new Date(Date.now() + REFRESH_TOKEN_EXPIRY_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    insertRefreshToken.run(user.id, refreshToken, refreshExpiresAt);
+
+    res.json({
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: 900, // 15 minutes
+      refresh_token: refreshToken,
+      scope: authCode.scope
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'server_error', error_description: 'Token generation failed' });
+  }
+});
+
 // Request password reset
 app.post('/forgot-password', authLimiter, (req, res) => {
   try {
@@ -710,6 +939,9 @@ app.listen(PORT, () => {
   console.log('  DELETE /clients/:id         - Delete client');
   console.log('  POST   /clients/:id/secret  - Regenerate client secret');
   console.log('  GET    /scopes              - List available scopes');
+  console.log('\n  OAuth 2.0 Authorization Code Flow:');
+  console.log('  GET    /oauth/authorize     - Authorization endpoint (protected)');
+  console.log('  POST   /oauth/token         - Token endpoint');
 });
 
 module.exports = app;
